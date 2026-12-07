@@ -422,6 +422,7 @@ async function tratarTrocarSenha(request, env, usuario) {
 // RESUMO (dashboard)
 // ---------------------------------------------------------------------------
 async function tratarResumo(env, usuario) {
+  await garantirColunaExcluida(env);
   const hojeISO = new Date().toISOString().slice(0, 10);
   const [{ total: eventosFuturos }] = (await env.DB.prepare(
     `SELECT COUNT(*) as total FROM eventos WHERE fim >= ?`
@@ -431,7 +432,7 @@ async function tratarResumo(env, usuario) {
   const resumo = { eventosFuturos, avisosPublicados: avisos };
 
   if (usuario.papel === 'admin' || usuario.papel === 'tecnica' || usuario.papel === 'diretoria' || usuario.papel === 'financeiro') {
-    const [{ total: atletas }] = (await env.DB.prepare(`SELECT COUNT(*) as total FROM atletas`).all()).results;
+    const [{ total: atletas }] = (await env.DB.prepare(`SELECT COUNT(*) as total FROM atletas WHERE excluida=0`).all()).results;
     const [{ total: documentos }] = (await env.DB.prepare(`SELECT COUNT(*) as total FROM documentos`).all()).results;
     const [{ total: pendentes }] = (await env.DB.prepare(`SELECT COUNT(*) as total FROM pagamentos WHERE status='pendente'`).all()).results;
     Object.assign(resumo, { atletas, documentos, pagamentosPendentes: pendentes });
@@ -446,13 +447,34 @@ async function tratarResumo(env, usuario) {
 // ---------------------------------------------------------------------------
 // ATLETAS (somente admin)
 // ---------------------------------------------------------------------------
+// Garante (uma vez por instância) a coluna de exclusão lógica em atletas — uma atleta "excluída"
+// some das listagens e seleções, mas o registro continua existindo, então mensalidades, taxas,
+// pagamentos e documentos já lançados para ela permanecem intactos (nada é apagado em cascata).
+let colunaExcluidaGarantida = false;
+async function garantirColunaExcluida(env) {
+  if (colunaExcluidaGarantida) return;
+  try {
+    const { results } = await env.DB.prepare("SELECT name FROM pragma_table_info('atletas')").all();
+    if (!results.some(r => r.name === 'excluida')) {
+      await env.DB.prepare("ALTER TABLE atletas ADD COLUMN excluida INTEGER NOT NULL DEFAULT 0").run();
+    }
+  } catch (e) { /* outra instância pode ter criado a coluna ao mesmo tempo */ }
+  colunaExcluidaGarantida = true;
+}
 async function tratarAtletas(request, env, usuario, rota, metodo) {
   const bloqueado = exigirEquipe(usuario);
   if (bloqueado) return bloqueado;
+  await garantirColunaExcluida(env);
   const id = rota[1];
 
   if (metodo === 'GET' && !id) {
-    const { results } = await env.DB.prepare(`SELECT * FROM atletas ORDER BY nome`).all();
+    // por padrão só traz atletas ativas; passe ?incluirExcluidas=1 pra ver também as excluídas
+    const url = new URL(request.url);
+    const incluirExcluidas = url.searchParams.get('incluirExcluidas') === '1';
+    const sql = incluirExcluidas
+      ? `SELECT * FROM atletas ORDER BY nome`
+      : `SELECT * FROM atletas WHERE excluida=0 ORDER BY nome`;
+    const { results } = await env.DB.prepare(sql).all();
     return json({ atletas: results });
   }
   if (metodo === 'POST' && !id) {
@@ -479,9 +501,15 @@ async function tratarAtletas(request, env, usuario, rota, metodo) {
   if (metodo === 'DELETE' && id) {
     const bloqueadoExclusao = exigirGerenciar(usuario);
     if (bloqueadoExclusao) return bloqueadoExclusao;
-    await env.DB.prepare(`DELETE FROM atletas WHERE id=?`).bind(id).run();
-    await env.DB.prepare(`DELETE FROM documentos WHERE atleta_id=?`).bind(id).run();
-    await env.DB.prepare(`DELETE FROM pagamentos WHERE atleta_id=?`).bind(id).run();
+    // Exclusão lógica: a atleta some das listagens, mas o registro é mantido —
+    // documentos, pagamentos, mensalidades e taxas já lançados continuam intactos.
+    await env.DB.prepare(`UPDATE atletas SET excluida=1 WHERE id=?`).bind(id).run();
+    return json({ ok: true });
+  }
+  if (metodo === 'POST' && id && rota[2] === 'reativar') {
+    const bloqueadoReativar = exigirGerenciar(usuario);
+    if (bloqueadoReativar) return bloqueadoReativar;
+    await env.DB.prepare(`UPDATE atletas SET excluida=0 WHERE id=?`).bind(id).run();
     return json({ ok: true });
   }
   return erro('Rota inválida.', 404);
@@ -912,6 +940,7 @@ async function garantirColunaObsMensalidade(env) {
 
 async function tratarMensalidades(request, env, usuario, rota, metodo) {
   await garantirColunaObsMensalidade(env);
+  await garantirColunaExcluida(env);
   const bloqueado = exigirFinanceiro(usuario);
   if (bloqueado) return bloqueado;
   const id = rota[1];
@@ -932,29 +961,42 @@ async function tratarMensalidades(request, env, usuario, rota, metodo) {
   }
   if (metodo === 'POST' && id === 'gerar-ano') {
     const c = await request.json();
-    const ano = parseInt(c.ano);
+    // modo 'mes': lança só um mês específico (c.mes no formato AAAA-MM).
+    // modo 'ano' (padrão, mantém compatibilidade): lança as 12 parcelas do ano (c.ano).
+    const modo = c.modo === 'mes' ? 'mes' : 'ano';
     const diaVencimento = parseInt(c.diaVencimento) || 10;
     const desconto = !!c.desconto;
-    if (!ano) return erro('Informe o ano.');
 
-    // pega todas as atletas que já têm um valor de mensalidade definido
+    // pega todas as atletas ATIVAS que já têm um valor de mensalidade definido
     const { results: atletas } = await env.DB.prepare(
-      `SELECT id, valor_mensalidade, observacao_mensalidade FROM atletas WHERE valor_mensalidade IS NOT NULL AND valor_mensalidade > 0`
+      `SELECT id, valor_mensalidade, observacao_mensalidade FROM atletas WHERE excluida=0 AND valor_mensalidade IS NOT NULL AND valor_mensalidade > 0`
     ).all();
     if (atletas.length === 0) return erro('Nenhuma atleta tem valor de mensalidade definido ainda. Preencha em "Valores de Mensalidade" antes de lançar em massa.');
+
+    let mesesAlvo, prefixoBusca;
+    if (modo === 'mes') {
+      const mesReferencia = (c.mes || '').trim();
+      if (!/^\d{4}-\d{2}$/.test(mesReferencia)) return erro('Informe o mês (AAAA-MM).');
+      mesesAlvo = [mesReferencia];
+      prefixoBusca = mesReferencia;
+    } else {
+      const ano = parseInt(c.ano);
+      if (!ano) return erro('Informe o ano.');
+      mesesAlvo = Array.from({ length: 12 }, (_, i) => ano + '-' + String(i + 1).padStart(2, '0'));
+      prefixoBusca = ano + '-%';
+    }
 
     // já existentes, pra não duplicar
     const { results: existentes } = await env.DB.prepare(
       `SELECT atleta_id, mes_referencia FROM mensalidades WHERE mes_referencia LIKE ?`
-    ).bind(ano + '-%').all();
+    ).bind(prefixoBusca).all();
     const jaLancados = new Set(existentes.map(e => e.atleta_id + '|' + e.mes_referencia));
 
     let criadas = 0, ignoradas = 0;
     for (const a of atletas) {
       const valorBase = a.valor_mensalidade;
       const valorFinal = desconto ? Math.round(valorBase * 0.9 * 100) / 100 : valorBase;
-      for (let mes = 1; mes <= 12; mes++) {
-        const mesReferencia = ano + '-' + String(mes).padStart(2, '0');
+      for (const mesReferencia of mesesAlvo) {
         if (jaLancados.has(a.id + '|' + mesReferencia)) { ignoradas++; continue; }
         const vencimento = mesReferencia + '-' + String(diaVencimento).padStart(2, '0');
         const novoId = gerarId('mn');
@@ -1006,13 +1048,14 @@ async function tratarMensalidades(request, env, usuario, rota, metodo) {
 // ---------------------------------------------------------------------------
 async function tratarValoresMensalidade(request, env, usuario, rota, metodo) {
   await garantirColunaObsMensalidade(env);
+  await garantirColunaExcluida(env);
   const bloqueado = exigirFinanceiro(usuario);
   if (bloqueado) return bloqueado;
   const atletaId = rota[1];
 
   if (metodo === 'GET' && !atletaId) {
     const { results } = await env.DB.prepare(
-      `SELECT id, nome, responsavel, setor, valor_mensalidade, observacao_mensalidade FROM atletas ORDER BY nome`
+      `SELECT id, nome, responsavel, setor, valor_mensalidade, observacao_mensalidade FROM atletas WHERE excluida=0 ORDER BY nome`
     ).all();
     return json({ atletas: results });
   }
@@ -1049,6 +1092,7 @@ async function garantirTabelaChamadas(env) {
 async function tratarChamada(request, env, usuario, rota, metodo) {
   if (usuario.papel === 'usuario') return erro('Sem acesso à chamada.', 403);
   await garantirTabelaChamadas(env);
+  await garantirColunaExcluida(env);
   const url = new URL(request.url);
   const dataOk = (d) => /^\d{4}-\d{2}-\d{2}$/.test(d || '');
 
@@ -1057,7 +1101,7 @@ async function tratarChamada(request, env, usuario, rota, metodo) {
     const data = url.searchParams.get('data');
     if (!dataOk(data)) return erro('Data inválida.', 400);
     const { results: atletas } = await env.DB.prepare(
-      `SELECT id, nome, setor, categoria FROM atletas ORDER BY nome`
+      `SELECT id, nome, setor, categoria FROM atletas WHERE excluida=0 ORDER BY nome`
     ).all();
     const { results: regs } = await env.DB.prepare(
       `SELECT atleta_id, status FROM chamadas WHERE data = ?`
@@ -1078,6 +1122,7 @@ async function tratarChamada(request, env, usuario, rota, metodo) {
               SUM(CASE WHEN c.status = 'F' THEN 1 ELSE 0 END) AS faltas
          FROM atletas a
          LEFT JOIN chamadas c ON c.atleta_id = a.id AND c.data >= ? AND c.data <= ?
+        WHERE a.excluida=0
         GROUP BY a.id ORDER BY a.nome`
     ).bind(de, ate).all();
     const { results: dias } = await env.DB.prepare(
