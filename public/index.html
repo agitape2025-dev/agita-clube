@@ -3608,10 +3608,12 @@ async function renderInicio(){
    ================================================================ */
 let fotoAtletaTemp = null;
 let filtroSetorAtletas = 'todos';
+let mostrarExcluidasAtletas = false;
 async function renderAtletas(){
   if(!ehEquipe()){ irPara('inicio'); return; }
   const c = document.getElementById('conteudo');
   filtroSetorAtletas = 'todos';
+  mostrarExcluidasAtletas = false;
   c.innerHTML = `
     <div class="cabecalho-secao">
       <div><h2>Atletas</h2><p>Cadastro e acompanhamento das atletas do clube.</p></div>
@@ -3619,8 +3621,11 @@ async function renderAtletas(){
     </div>
     <div class="grade-dashboard" id="resumo-setores" style="margin-bottom:22px;"></div>
     <div class="cartao">
-      <div class="campo" style="max-width:320px;margin-bottom:0;">
-        <input type="text" id="busca-atleta" placeholder="Buscar por nome..." oninput="renderTabelaAtletas()">
+      <div class="linha-form" style="align-items:flex-end;">
+        <div class="campo" style="max-width:320px;margin-bottom:0;">
+          <input type="text" id="busca-atleta" placeholder="Buscar por nome..." oninput="renderTabelaAtletas()">
+        </div>
+        ${podeGerenciar() ? `<div class="campo" style="max-width:220px;margin-bottom:0;"><button class="btn btn-secundario" id="btn-toggle-excluidas" onclick="alternarExcluidasAtletas()">Ver atletas excluídas</button></div>` : ''}
       </div>
     </div>
     <div class="cartao"><div class="tabela-wrap" id="tabela-atletas">Carregando...</div></div>
@@ -3631,6 +3636,28 @@ async function renderAtletas(){
   }catch(e){ atletasCache = []; }
   renderResumoSetoresAtletas();
   renderTabelaAtletas();
+}
+async function alternarExcluidasAtletas(){
+  mostrarExcluidasAtletas = !mostrarExcluidasAtletas;
+  const botao = document.getElementById('btn-toggle-excluidas');
+  if(botao) botao.textContent = mostrarExcluidasAtletas ? 'Ver atletas ativas' : 'Ver atletas excluídas';
+  try{
+    const dados = mostrarExcluidasAtletas ? await api('atletas?incluirExcluidas=1') : await api('atletas');
+    atletasCache = dados.atletas;
+  }catch(e){ atletasCache = []; }
+  renderResumoSetoresAtletas();
+  renderTabelaAtletas();
+}
+async function reativarAtleta(id){
+  if(!confirm('Reativar esta atleta? Ela volta a aparecer normalmente nas listagens.')) return;
+  try{ await api('atletas/'+id+'/reativar', {method:'POST'}); }catch(e){ return; }
+  try{
+    const dados = await api('atletas?incluirExcluidas=1');
+    atletasCache = dados.atletas;
+  }catch(e){ atletasCache = []; }
+  renderResumoSetoresAtletas();
+  renderTabelaAtletas();
+  mostrarToast('Atleta reativada com sucesso.');
 }
 function filtrarPorSetor(chave){
   filtroSetorAtletas = chave;
@@ -3645,15 +3672,16 @@ function renderResumoSetoresAtletas(){
   ];
   const alvo = document.getElementById('resumo-setores');
   if(!alvo) return;
-  const semSetorQtd = atletasCache.filter(a=>!setores.some(s=>s.chave===a.setor)).length;
+  const ativas = atletasCache.filter(a=>!a.excluida); // resumo sempre reflete só as atletas ativas
+  const semSetorQtd = ativas.filter(a=>!setores.some(s=>s.chave===a.setor)).length;
   const cartao = (chave, numero, rotulo) => `
     <div class="cartao-atalho ${filtroSetorAtletas===chave?'selecionado-filtro':''}" onclick="filtrarPorSetor('${chave}')">
       <div class="numero">${numero}</div>
       <div class="rotulo">${rotulo}</div>
     </div>`;
   alvo.innerHTML = `
-    ${cartao('todos', atletasCache.length, 'Total de atletas')}
-    ${setores.map(s=>cartao(s.chave, atletasCache.filter(a=>a.setor===s.chave).length, s.rotulo)).join('')}
+    ${cartao('todos', ativas.length, 'Total de atletas')}
+    ${setores.map(s=>cartao(s.chave, ativas.filter(a=>a.setor===s.chave).length, s.rotulo)).join('')}
     ${semSetorQtd>0 ? cartao('sem-setor', semSetorQtd, 'Sem setor definido') : ''}
   `;
 }
@@ -3673,19 +3701,21 @@ function renderTabelaAtletas(){
       <thead><tr><th></th><th>Nome</th><th>Nascimento</th><th>Categoria</th><th>Setor</th><th>Responsável</th><th>Telefone</th><th></th></tr></thead>
       <tbody>
         ${lista.map(a=>`
-          <tr>
+          <tr${a.excluida?' style="opacity:.6;"':''}>
             <td>${a.foto ? `<img class="avatar-mini" src="${a.foto}">` : `<span class="avatar-mini"></span>`}</td>
-            <td>${a.nome}</td>
+            <td>${a.nome}${a.excluida?' <span class="selo-admin" style="background:#888;">Excluída</span>':''}</td>
             <td>${formatarData(a.nascimento)}</td>
             <td>${a.categoria||'—'}</td>
             <td>${formatarSetor(a.setor)}</td>
             <td>${a.responsavel||'—'}</td>
             <td>${a.telefone||'—'}</td>
             <td style="white-space:nowrap;">
-              ${podeGerenciar() ? `
+              ${!podeGerenciar() ? '—' : a.excluida ? `
+              <button class="btn btn-sm btn-primario" onclick="reativarAtleta('${a.id}')">Reativar</button>
+              ` : `
               <button class="btn btn-sm btn-secundario" onclick="abrirFormAtleta('${a.id}')">Editar</button>
               <button class="btn btn-sm btn-perigo" onclick="excluirAtleta('${a.id}')">Excluir</button>
-              ` : '—'}
+              `}
             </td>
           </tr>`).join('')}
       </tbody>
@@ -3762,7 +3792,7 @@ async function salvarAtleta(id){
   mostrarToast('Atleta salva com sucesso.');
 }
 async function excluirAtleta(id){
-  if(!confirm('Excluir esta atleta? Isso também remove documentos e pagamentos vinculados a ela.')) return;
+  if(!confirm('Excluir esta atleta? Ela deixará de aparecer nas listagens, mas documentos, mensalidades, taxas e pagamentos já lançados continuam preservados no histórico.')) return;
   try{ await api('atletas/'+id, {method:'DELETE'}); }catch(e){ return; }
   await renderAtletas();
 }
@@ -4626,13 +4656,21 @@ async function renderFinanceiroMensalidades(){
     </div>
 
     <div class="cartao">
-      <h3 style="margin-top:0;">Lançamento em massa (ano inteiro)</h3>
-      <p style="color:var(--texto-suave);margin-top:0;">Gera as 12 parcelas do ano para todas as atletas que já têm valor de mensalidade definido em "Valores de Mensalidade". Parcelas já existentes não são duplicadas.</p>
+      <h3 style="margin-top:0;">Lançamento em massa</h3>
+      <p style="color:var(--texto-suave);margin-top:0;">Gera mensalidades para todas as atletas que já têm valor de mensalidade definido em "Valores de Mensalidade". Parcelas já existentes não são duplicadas.</p>
+      <div class="campo" style="max-width:260px;">
+        <label>Período</label>
+        <select id="mn-massa-periodo" onchange="alternarPeriodoMassa()">
+          <option value="mes">Um mês específico</option>
+          <option value="ano">Ano inteiro (12 parcelas)</option>
+        </select>
+      </div>
       <div class="linha-form">
-        <div class="campo"><label>Ano</label><input type="number" id="mn-massa-ano" value="${new Date().getFullYear()}"></div>
+        <div class="campo" id="mn-massa-campo-mes"><label>Mês</label><input type="month" id="mn-massa-mes"></div>
+        <div class="campo" id="mn-massa-campo-ano" style="display:none;"><label>Ano</label><input type="number" id="mn-massa-ano" value="${new Date().getFullYear()}"></div>
         <div class="campo"><label>Dia do vencimento</label><input type="number" id="mn-massa-dia" value="10" min="1" max="28"></div>
       </div>
-      <div class="barra-acoes"><button class="btn btn-primario" onclick="lancarMensalidadesEmMassa()">Gerar mensalidades do ano</button></div>
+      <div class="barra-acoes"><button class="btn btn-primario" onclick="lancarMensalidadesEmMassa()">Gerar mensalidades</button></div>
     </div>
 
     <div class="cartao">
@@ -4717,13 +4755,27 @@ async function lancarMensalidade(){
   montarFiltroMesMensalidades();
   renderTabelaMensalidades();
 }
+function alternarPeriodoMassa(){
+  const periodo = document.getElementById('mn-massa-periodo').value;
+  document.getElementById('mn-massa-campo-mes').style.display = periodo==='mes' ? '' : 'none';
+  document.getElementById('mn-massa-campo-ano').style.display = periodo==='ano' ? '' : 'none';
+}
 async function lancarMensalidadesEmMassa(){
-  const ano = parseInt(document.getElementById('mn-massa-ano').value);
+  const periodo = document.getElementById('mn-massa-periodo').value;
   const diaVencimento = parseInt(document.getElementById('mn-massa-dia').value) || 10;
-  if(!ano){ mostrarToast('Informe o ano.'); return; }
+  const corpo = {modo: periodo, diaVencimento, desconto:false};
+  if(periodo==='mes'){
+    const mes = document.getElementById('mn-massa-mes').value;
+    if(!mes){ mostrarToast('Informe o mês.'); return; }
+    corpo.mes = mes;
+  }else{
+    const ano = parseInt(document.getElementById('mn-massa-ano').value);
+    if(!ano){ mostrarToast('Informe o ano.'); return; }
+    corpo.ano = ano;
+  }
   let resultado;
   try{
-    resultado = await api('mensalidades/gerar-ano', {method:'POST', corpo:{ano, diaVencimento, desconto:false}});
+    resultado = await api('mensalidades/gerar-ano', {method:'POST', corpo});
   }catch(e){ return; }
   mostrarToast(`${resultado.criadas} parcela(s) geradas. ${resultado.ignoradas} já existiam.`);
   mensalidadesCache = (await api('mensalidades')).mensalidades;
